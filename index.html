@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Word Reader</title>
+<style>
+:root{color-scheme:dark;--bg:#17181b;--bar:#222428;--fg:#e8e6e1;--mut:#8d9099;--acc:#ffc928}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.3 system-ui,sans-serif}
+header{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:16px;height:48px;padding:0 14px;
+  background:var(--bar);border-bottom:1px solid #0008;white-space:nowrap;overflow-x:auto}
+header label{display:flex;align-items:center;gap:8px;color:var(--mut)}
+button,select,input[type=number]{font:inherit;color:var(--fg);background:#33363c;border:1px solid #454951;border-radius:6px;height:30px;padding:0 12px}
+button,select{cursor:pointer}
+select{max-width:220px;padding:0 6px;text-overflow:ellipsis}
+button:hover:not(:disabled){background:#3d4148}
+button:disabled{opacity:.4;cursor:default}
+#play{min-width:104px;background:var(--acc);border-color:var(--acc);color:#1a1400;font-weight:600}
+#play:hover:not(:disabled){background:#ffd451}
+input[type=number]{width:52px;padding:0 6px}
+input[type=range]{width:170px;accent-color:var(--acc)}
+output{color:var(--fg);min-width:74px;font-variant-numeric:tabular-nums}
+#note{color:var(--acc);overflow:hidden;text-overflow:ellipsis}
+#where{margin-left:auto;color:var(--mut);font-variant-numeric:tabular-nums}
+#doc{display:flex;flex-direction:column;align-items:center;gap:12px;padding:16px 0 60vh}
+.page{position:relative;flex:none;background:#fff;cursor:pointer;box-shadow:0 1px 6px #000a;contain:strict}
+canvas{display:block;width:100%;height:100%}
+#hl{position:absolute;pointer-events:none}
+#hl::before{content:"";position:absolute;inset:0;border-radius:3px;background:#ffd23e;mix-blend-mode:multiply}
+#hl[data-n]{outline:2px solid #d99a00;outline-offset:1px;border-radius:3px}
+#hl[data-n]::after{content:attr(data-n);position:absolute;left:50%;bottom:calc(100% + 8px);translate:-50%;
+  background:#17181b;color:#fff;font:600 16px/1 system-ui,sans-serif;padding:6px 10px;border-radius:6px}
+#empty{position:fixed;inset:64px 16px 16px;display:grid;place-content:center;gap:6px;text-align:center;cursor:pointer;
+  border:2px dashed #454951;border-radius:14px;color:var(--mut);font-size:18px}
+#empty small{font-size:13px}
+.has-doc #empty{display:none}
+.drag #empty{display:grid;border-color:var(--acc);color:var(--acc);background:#17181bee;z-index:3}
+</style>
+
+<header>
+  <button id="open">Open PDF</button>
+  <select id="recent" title="Recent PDFs (stored in this browser only)" hidden></select>
+  <button id="play" disabled>▶ Start</button>
+  <label>Speed <input id="wpm" type="range" min="60" max="1200" step="10"><output id="wpmv"></output></label>
+  <label title="0 = start immediately on click">Countdown <input id="count" type="number" min="0" max="9"> s</label>
+  <label title="Skips footnotes, superscript footnote numbers, page numbers and running headers"><input id="skip" type="checkbox"> Skip footnotes</label>
+  <span id="note"></span>
+  <span id="where"></span>
+</header>
+<main id="doc"></main>
+<div id="empty">Drag and drop a PDF here<small>or click to choose one · Space: start/pause · ← →: speed</small></div>
+<input id="file" type="file" accept="application/pdf" hidden>
+
+<script type="module">
+import * as pdfjs from 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs';
+pdfjs.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs';
+
+const $ = id => document.getElementById(id);
+const doc = $('doc'), hl = Object.assign(document.createElement('div'), {id: 'hl'});
+const mctx = document.createElement('canvas').getContext('2d');   // only for measuring text
+const DPR = Math.min(devicePixelRatio || 1, 2);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const cfg = Object.assign({wpm: 300, count: 3, skip: true}, JSON.parse(localStorage.wr || '{}'));
+
+let pdf, pages = [], baseW = 1, scale = 1, key = '';
+let pos = null, playing = false, token = 0, lastLine = null;
+const sizes = new Map();   // word height -> count, across the document: the most common one is body text
+const vis = new Set();   // pages near the viewport; only these keep a canvas
+
+/* ---------- settings ---------- */
+function setWpm(v) {
+  cfg.wpm = Math.max(60, Math.min(1200, v));
+  $('wpm').value = cfg.wpm; $('wpmv').value = cfg.wpm + ' wpm';
+  localStorage.wr = JSON.stringify(cfg);
+}
+setWpm(cfg.wpm);
+$('count').value = cfg.count;
+$('wpm').oninput = e => setWpm(+e.target.value);
+$('skip').checked = cfg.skip;
+$('skip').onchange = e => { cfg.skip = e.target.checked; localStorage.wr = JSON.stringify(cfg); };
+$('count').oninput = e => { cfg.count = Math.max(0, Math.min(9, e.target.value | 0)); localStorage.wr = JSON.stringify(cfg); };
+
+let noteT;
+function note(msg) { $('note').textContent = msg; clearTimeout(noteT); noteT = setTimeout(() => $('note').textContent = '', 5000); }
+
+/* ---------- pages: lazy canvas rendering ---------- */
+const io = new IntersectionObserver(es => {
+  for (const e of es) {
+    const p = +e.target.dataset.p;
+    if (e.isIntersecting) { vis.add(p); load(p).catch(() => {}); }
+    else { vis.delete(p); unload(p); }
+  }
+}, {rootMargin: '150% 0px'});
+
+function fit() { scale = Math.min(innerWidth - 24, 920) / baseW; doc.style.setProperty('--s', scale); }
+function size(s, w, h) { s.el.style.width = `calc(var(--s)*${w}px)`; s.el.style.height = `calc(var(--s)*${h}px)`; }
+
+function load(p) {
+  const s = pages[p];
+  if (s.job) return s.job;
+  const gen = s.gen, live = () => { if (gen !== s.gen) throw new Error('stale'); };
+  const job = s.job = (async () => {
+    const page = await pdf.getPage(p + 1); live();
+    const v1 = page.getViewport({scale: 1}), vp = page.getViewport({scale: scale * DPR});
+    size(s, v1.width, v1.height);
+    const c = document.createElement('canvas');
+    c.width = vp.width | 0; c.height = vp.height | 0;
+    s.task = page.render({canvasContext: c.getContext('2d', {alpha: false}), viewport: vp});
+    await s.task.promise; live();
+    s.el.prepend(c);
+  })();
+  job.catch(() => { if (s.job === job) s.job = null; });
+  return job;
+}
+function unload(p) {
+  const s = pages[p];
+  s.gen++; s.task?.cancel(); s.task = s.job = null;
+  const c = s.el.querySelector('canvas');
+  if (c) { c.width = 0; c.remove(); }
+}
+
+/* ---------- words: one box per word, in page units (scale 1) ---------- */
+function words(p) {
+  const s = pages[p];
+  return s.words ??= (async () => {
+    // Render first so the PDF's own fonts are loaded and word widths measure accurately.
+    await load(p).catch(() => {});
+    if (!vis.has(p)) unload(p);
+    const page = await pdf.getPage(p + 1);
+    const vp = page.getViewport({scale: 1}), tc = await page.getTextContent(), out = [];
+    let open = null;   // last word, while the next item may still be a continuation of it
+    for (const it of tc.items) {
+      if (!it.str.trim()) { open = null; continue; }
+      const t = pdfjs.Util.transform(vp.transform, it.transform);
+      const h = Math.hypot(t[2], t[3]) || it.height || 10, x0 = t[4], base = t[5];
+      mctx.font = `${h}px "${it.fontName}",${tc.styles[it.fontName]?.fontFamily || 'sans-serif'}`;
+      const k = it.width / (mctx.measureText(it.str).width || 1);
+      for (const m of it.str.matchAll(/\S+/g)) {
+        const x = x0 + mctx.measureText(it.str.slice(0, m.index)).width * k;
+        const w = mctx.measureText(m[0]).width * k;
+        if (open && m.index === 0 && Math.abs(open.b - base) < h * .3 && Math.abs(x - open.x - open.w) < h * .25 && Math.abs(open.h - h * 1.1) < 1)
+          { open.w = x + w - open.x; open.t += m[0]; }
+        else out.push(open = {x, y: base - h * .85, w, h: h * 1.1, b: base, t: m[0]});
+      }
+      if (it.hasEOL || /\s$/.test(it.str)) open = null;
+    }
+    mark(out);
+    return out;
+  })();
+}
+// Flag what isn't running text: footnotes (smaller type below the last body line), their superscript
+// numbers in the text, running headers (smaller type above the first body line) and the page number.
+function mark(ws) {
+  for (const w of ws) { const k = Math.round(w.h * 2); sizes.set(k, (sizes.get(k) || 0) + 1); }
+  let body = 0, n = 0;
+  for (const [k, c] of sizes) if (c > n) { n = c; body = k / 2; }
+  const num = w => /^(\d+|[ivxlc]+)$/i.test(w.t);
+  const small = w => w.h < body * .93;
+  const lone = w => num(w) && !ws.some(o => o !== w && Math.abs(o.b - w.b) < 2);   // a number alone on its line
+  const main = ws.filter(w => !small(w) && !lone(w));
+  if (main.length < ws.length * .2) return;   // page is mostly small type (e.g. bibliography): read it all
+  const top = Math.min(...main.map(w => w.b)), low = Math.max(...main.map(w => w.b));
+  for (const w of ws) w.skip = lone(w) || small(w) && (w.b > low || w.b < top - body / 2 || /^\d+$/.test(w.t));
+}
+
+/* ---------- highlight + auto scroll ---------- */
+async function show(p, i, behavior = 'smooth') {
+  const s = pages[p], w = (await s.words)[i];
+  pos = {p, i};
+  if (hl.parentNode !== s.el) s.el.append(hl);
+  hl.style.left = w.x * scale - 2 + 'px'; hl.style.top = w.y * scale + 'px';
+  hl.style.width = w.w * scale + 4 + 'px'; hl.style.height = w.h * scale + 'px';
+  const line = p + ':' + w.b;
+  if (line !== lastLine) {   // keep the current line at a fixed height on screen
+    lastLine = line;
+    $('where').textContent = `${p + 1} / ${pages.length}`;
+    const y = s.el.getBoundingClientRect().top + w.y * scale, target = innerHeight * .4;
+    if (Math.abs(y - target) > 4) scrollTo({top: scrollY + y - target, behavior});
+  }
+}
+
+async function next({p, i}) {
+  for (i++; p < pages.length; p++, i = 0) {
+    const ws = await words(p);
+    while (cfg.skip && ws[i]?.skip) i++;
+    if (i < ws.length) return [p, i];
+  }
+}
+function topPage() {
+  for (const p of [...vis].sort((a, b) => a - b)) if (pages[p].el.getBoundingClientRect().bottom > 80) return p;
+  return 0;
+}
+
+/* ---------- playback ---------- */
+async function start(p, i) {
+  const my = ++token;
+  if (p == null) {
+    const at = pos ? [pos.p, pos.i] : await next({p: topPage(), i: -1});
+    if (my !== token) return;
+    if (!at) return note('This PDF has no readable text (it may be scanned).');
+    [p, i] = at;
+  }
+  playing = true; $('play').textContent = '❚❚ Pause';
+  await show(p, i);
+  for (let c = cfg.count; c > 0; c--) {
+    hl.dataset.n = c;
+    await sleep(1000);
+    if (my !== token) return;
+  }
+  delete hl.dataset.n;
+  let due = performance.now();
+  for (;;) {
+    const now = performance.now();
+    due += 60000 / cfg.wpm;
+    if (due < now - 250) due = now;   // tab was asleep: don't fast-forward
+    await sleep(due - now);
+    if (my !== token) return;
+    const nx = await next(pos);
+    if (my !== token) return;
+    if (!nx) return pause();
+    await show(...nx);
+  }
+}
+function pause() {
+  token++; playing = false;
+  delete hl.dataset.n;
+  $('play').textContent = '▶ Start';
+  if (pos && key) localStorage[key] = pos.p + ',' + pos.i;
+}
+const toggle = () => playing ? pause() : start();
+
+/* ---------- opening a file ---------- */
+// Recently opened PDFs are kept in this browser's IndexedDB (on this machine only): they fill the
+// "recent" list, and a refresh reopens the latest one.
+const idb = (mode, fn) => new Promise((res, rej) => {
+  const o = indexedDB.open('wr', 1);
+  o.onupgradeneeded = () => o.result.createObjectStore('f');
+  o.onerror = () => rej(o.error);
+  o.onsuccess = () => {
+    const r = fn(o.result.transaction('f', mode).objectStore('f'));
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  };
+});
+
+const KEEP = 8;
+let recent = new Map();   // key -> File
+async function recents() {
+  const all = await idb('readonly', s => s.getAll());
+  return all.filter(v => v.file).sort((a, b) => b.t - a.t);
+}
+function fill(list) {
+  recent = new Map(list.map(r => [r.k, r.file]));
+  $('recent').replaceChildren(...list.map(r => new Option(r.file.name, r.k)));
+  $('recent').value = key; $('recent').hidden = !list.length;
+}
+async function remember(file, k) {
+  await idb('readwrite', s => (s.delete('last'), s.put({k, file, t: Date.now()}, k)));
+  const all = await recents();
+  for (const r of all.slice(KEEP)) await idb('readwrite', s => s.delete(r.k));
+  fill(all.slice(0, KEEP));
+}
+
+async function open(file) {
+  if (!file) return;
+  if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) return note('PDF files only.');
+  pause(); key = '';
+  try {
+    const next = await pdfjs.getDocument({data: await file.arrayBuffer()}).promise;
+    io.disconnect(); vis.clear(); pdf?.destroy();
+    pdf = next; pos = lastLine = null; sizes.clear(); hl.remove(); doc.textContent = '';
+    const v = (await pdf.getPage(1)).getViewport({scale: 1});
+    baseW = v.width; fit();
+    pages = Array.from({length: pdf.numPages}, (_, p) => {
+      const s = {el: document.createElement('div'), gen: 0};
+      s.el.className = 'page'; s.el.dataset.p = p; size(s, v.width, v.height);
+      doc.append(s.el); io.observe(s.el);
+      return s;
+    });
+    document.body.classList.add('has-doc');
+    document.title = file.name;
+    $('play').disabled = false; $('where').textContent = `1 / ${pages.length}`;
+    scrollTo(0, 0);
+    key = `wr:${file.name}:${file.size}`;
+    remember(file, key).catch(() => {});
+    const [p, i] = (localStorage[key] || '').split(',').map(Number);   // resume where we left off
+    if (p < pages.length && i < (await words(p)).length) { await show(p, i, 'instant'); note('Press Space to resume where you left off'); }
+  } catch (e) {
+    console.error(e);
+    note(e.name === 'PasswordException' ? 'Password-protected PDFs are not supported.' : 'Could not open the PDF.');
+  }
+}
+
+recents().then(l => { fill(l); if (l[0] && !pdf) open(l[0].file); }).catch(() => {});
+$('recent').onchange = e => { const f = recent.get(e.target.value); e.target.blur(); open(f); };
+
+/* ---------- input ---------- */
+$('open').onclick = $('empty').onclick = () => $('file').click();
+$('file').onchange = e => { open(e.target.files[0]); e.target.value = ''; };
+$('play').onclick = toggle;
+
+doc.onclick = async e => {
+  const el = e.target.closest('.page');
+  if (!el) return;
+  const p = +el.dataset.p, r = el.getBoundingClientRect();
+  const x = (e.clientX - r.left) / scale, y = (e.clientY - r.top) / scale;
+  const ws = await words(p);
+  let best = -1, bd = 24 / scale;   // nearest word within 24px of the click
+  ws.forEach((w, i) => {
+    if (cfg.skip && w.skip) return;
+    const d = Math.hypot(Math.max(w.x - x, 0, x - w.x - w.w), Math.max(w.y - y, 0, y - w.y - w.h));
+    if (d < bd) { bd = d; best = i; }
+  });
+  if (best >= 0) start(p, best);
+};
+
+addEventListener('keydown', e => {
+  if (!pdf || e.metaKey || e.ctrlKey || e.altKey || /^(BUTTON|INPUT)$/.test(e.target.tagName) && e.target.type !== 'range') return;
+  if (e.code === 'Space') { e.preventDefault(); toggle(); }
+  else if (e.code === 'ArrowRight') { e.preventDefault(); setWpm(cfg.wpm + 20); }
+  else if (e.code === 'ArrowLeft') { e.preventDefault(); setWpm(cfg.wpm - 20); }
+});
+
+let dragN = 0;
+addEventListener('dragenter', e => { e.preventDefault(); if (++dragN === 1) document.body.classList.add('drag'); });
+addEventListener('dragleave', () => { if (--dragN === 0) document.body.classList.remove('drag'); });
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => { e.preventDefault(); dragN = 0; document.body.classList.remove('drag'); open(e.dataTransfer.files[0]); });
+
+let resizeT;
+addEventListener('resize', () => {
+  clearTimeout(resizeT);
+  resizeT = setTimeout(() => {
+    if (!pdf) return;
+    const old = scale; fit();
+    if (scale === old) return;
+    for (const p of vis) { unload(p); load(p).catch(() => {}); }
+    if (pos) { lastLine = null; show(pos.p, pos.i, 'instant'); }
+  }, 150);
+});
+addEventListener('pagehide', () => { if (pos && key) localStorage[key] = pos.p + ',' + pos.i; });
+</script>
+</html>
