@@ -21,7 +21,8 @@ input[type=number]{width:52px;padding:0 6px}
 input[type=range]{width:170px;accent-color:var(--acc)}
 output{color:var(--fg);min-width:74px;font-variant-numeric:tabular-nums}
 #note{color:var(--acc);overflow:hidden;text-overflow:ellipsis}
-#where{margin-left:auto;color:var(--mut);font-variant-numeric:tabular-nums}
+#eta{margin-left:auto;font-variant-numeric:tabular-nums}
+#where{color:var(--mut);font-variant-numeric:tabular-nums}
 #doc{display:flex;flex-direction:column;align-items:center;gap:12px;padding:16px 0 60vh}
 .page{position:relative;flex:none;background:#fff;cursor:pointer;box-shadow:0 1px 6px #000a;contain:strict}
 canvas{display:block;width:100%;height:100%}
@@ -45,7 +46,8 @@ canvas{display:block;width:100%;height:100%}
   <label title="0 = start immediately on click">Countdown <input id="count" type="number" min="0" max="9"> s</label>
   <label title="Skips footnotes, superscript footnote numbers, page numbers and running headers"><input id="skip" type="checkbox"> Skip footnotes</label>
   <span id="note"></span>
-  <span id="where"></span>
+  <span id="eta" title="Reading time left from the current word at this speed · average pages per minute"></span>
+  <span id="where" title="Page"></span>
 </header>
 <main id="doc"></main>
 <div id="empty">Drag and drop a PDF here<small>or click to choose one · Space: start/pause · ← →: speed</small></div>
@@ -63,7 +65,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const cfg = Object.assign({wpm: 300, count: 3, skip: true}, JSON.parse(localStorage.wr || '{}'));
 
 let pdf, pages = [], baseW = 1, scale = 1, key = '';
-let pos = null, playing = false, token = 0, lastLine = null;
+let pos = null, cur = null, playing = false, token = 0, lastLine = null;   // cur: the word at pos
 const sizes = new Map();   // word height -> count, across the document: the most common one is body text
 const vis = new Set();   // pages near the viewport; only these keep a canvas
 
@@ -72,12 +74,13 @@ function setWpm(v) {
   cfg.wpm = Math.max(60, Math.min(1200, v));
   $('wpm').value = cfg.wpm; $('wpmv').value = cfg.wpm + ' wpm';
   localStorage.wr = JSON.stringify(cfg);
+  stats();
 }
 setWpm(cfg.wpm);
 $('count').value = cfg.count;
 $('wpm').oninput = e => setWpm(+e.target.value);
 $('skip').checked = cfg.skip;
-$('skip').onchange = e => { cfg.skip = e.target.checked; localStorage.wr = JSON.stringify(cfg); };
+$('skip').onchange = e => { cfg.skip = e.target.checked; localStorage.wr = JSON.stringify(cfg); stats(); };
 $('count').oninput = e => { cfg.count = Math.max(0, Math.min(9, e.target.value | 0)); localStorage.wr = JSON.stringify(cfg); };
 
 let noteT;
@@ -126,6 +129,10 @@ function words(p) {
     // Render first so the PDF's own fonts are loaded and word widths measure accurately.
     await load(p).catch(() => {});
     if (!vis.has(p)) unload(p);
+    return tally(s, await extract(p));
+  })();
+}
+async function extract(p) {
     const page = await pdf.getPage(p + 1);
     const vp = page.getViewport({scale: 1}), tc = await page.getTextContent(), out = [];
     let open = null;   // last word, while the next item may still be a continuation of it
@@ -144,14 +151,20 @@ function words(p) {
       }
       if (it.hasEOL || /\s$/.test(it.str)) open = null;
     }
-    mark(out);
     return out;
-  })();
+}
+// Marks skippable words and records the page's word counts: s.n = [all words, words actually read].
+function tally(s, ws) {
+  mark(ws, !s.n);
+  let u = 0;
+  for (const w of ws) { w.u = u; if (!w.skip) u++; }
+  s.n = [ws.length, u];
+  return ws;
 }
 // Flag what isn't running text: footnotes (smaller type below the last body line), their superscript
 // numbers in the text, running headers (smaller type above the first body line) and the page number.
-function mark(ws) {
-  for (const w of ws) { const k = Math.round(w.h * 2); sizes.set(k, (sizes.get(k) || 0) + 1); }
+function mark(ws, feed) {
+  if (feed) for (const w of ws) { const k = Math.round(w.h * 2); sizes.set(k, (sizes.get(k) || 0) + 1); }
   let body = 0, n = 0;
   for (const [k, c] of sizes) if (c > n) { n = c; body = k / 2; }
   const num = w => /^(\d+|[ivxlc]+)$/i.test(w.t);
@@ -166,7 +179,8 @@ function mark(ws) {
 /* ---------- highlight + auto scroll ---------- */
 async function show(p, i, behavior = 'smooth') {
   const s = pages[p], w = (await s.words)[i];
-  pos = {p, i};
+  pos = {p, i}; cur = w;
+  stats();
   if (hl.parentNode !== s.el) s.el.append(hl);
   hl.style.left = w.x * scale - 2 + 'px'; hl.style.top = w.y * scale + 'px';
   hl.style.width = w.w * scale + 4 + 'px'; hl.style.height = w.h * scale + 'px';
@@ -177,6 +191,44 @@ async function show(p, i, behavior = 'smooth') {
     const y = s.el.getBoundingClientRect().top + w.y * scale, target = innerHeight * .4;
     if (Math.abs(y - target) > 4) scrollTo({top: scrollY + y - target, behavior});
   }
+}
+
+/* ---------- time left + pages per minute ---------- */
+// Counts the words on every page in the background (text only, no rendering) so the estimate covers the
+// whole document; until that finishes, uncounted pages are assumed average and the time is shown with "~".
+async function survey(d) {
+  for (let p = 0; p < pages.length && pdf === d; p++) {
+    const s = pages[p];
+    if (!s.n) {
+      const ws = await extract(p).catch(() => null);
+      if (pdf !== d) return;
+      if (ws && !s.n) tally(s, ws);
+    }
+    if (p % 8 === 7) { stats(); await sleep(0); }
+  }
+  if (pdf === d) stats();
+}
+function stats() {
+  if (!pdf) return;
+  const k = +cfg.skip;
+  let known = 0, sum = 0;
+  for (const s of pages) if (s.n) { known++; sum += s.n[k]; }
+  let text = '';
+  if (known && sum) {
+    const avg = sum / known;   // words per page
+    let left = 0, from = 0;
+    if (pos) {
+      const n = pages[pos.p].n;
+      left = k ? n[1] - cur.u - !cur.skip : n[0] - pos.i - 1;
+      from = pos.p + 1;
+    }
+    for (let p = from; p < pages.length; p++) left += pages[p].n ? pages[p].n[k] : avg;
+    const t = Math.round(left / cfg.wpm * 60), pad = v => String(v).padStart(2, '0');
+    const time = t >= 3600 ? `${t / 3600 | 0}:${pad(t / 60 % 60 | 0)}:${pad(t % 60)}` : `${t / 60 | 0}:${pad(t % 60)}`;
+    const ppm = cfg.wpm / avg;
+    text = `${known < pages.length ? '~' : ''}${time} left · ${ppm.toFixed(ppm < .1 ? 2 : 1)} pages/min`;
+  }
+  if ($('eta').textContent !== text) $('eta').textContent = text;
 }
 
 async function next({p, i}) {
@@ -267,7 +319,7 @@ async function open(file) {
   try {
     const next = await pdfjs.getDocument({data: await file.arrayBuffer()}).promise;
     io.disconnect(); vis.clear(); pdf?.destroy();
-    pdf = next; pos = lastLine = null; sizes.clear(); hl.remove(); doc.textContent = '';
+    pdf = next; pos = cur = lastLine = null; sizes.clear(); $('eta').textContent = ''; hl.remove(); doc.textContent = '';
     const v = (await pdf.getPage(1)).getViewport({scale: 1});
     baseW = v.width; fit();
     pages = Array.from({length: pdf.numPages}, (_, p) => {
@@ -284,6 +336,7 @@ async function open(file) {
     remember(file, key).catch(() => {});
     const [p, i] = (localStorage[key] || '').split(',').map(Number);   // resume where we left off
     if (p < pages.length && i < (await words(p)).length) { await show(p, i, 'instant'); note('Press Space to resume where you left off'); }
+    survey(pdf);
   } catch (e) {
     console.error(e);
     note(e.name === 'PasswordException' ? 'Password-protected PDFs are not supported.' : 'Could not open the PDF.');
